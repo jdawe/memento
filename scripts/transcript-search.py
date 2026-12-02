@@ -505,11 +505,10 @@ def format_timestamp(iso_ts):
         return "unknown time"
     try:
         dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
-        # Convert to US/Eastern
-        from datetime import timedelta
-        eastern_offset = timedelta(hours=-4)  # EDT
-        dt_eastern = dt + eastern_offset
-        return dt_eastern.strftime("%Y-%m-%d %H:%M EDT")
+        # Convert to US/Eastern with DST (was a fixed -4h EDT offset, 1h off Nov-Mar)
+        from zoneinfo import ZoneInfo
+        dt_eastern = dt.astimezone(ZoneInfo("America/New_York"))
+        return dt_eastern.strftime("%Y-%m-%d %H:%M %Z")
     except (ValueError, TypeError):
         return iso_ts[:16] if len(iso_ts) >= 16 else iso_ts
 
