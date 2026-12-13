@@ -38,6 +38,17 @@ AGENT_DB_PATH = os.environ.get(
     os.path.expanduser("~/.openclaw/agents/main/agent/openclaw-agent.sqlite"),
 )
 
+# Claude CLI runtime session logs. Turns that OpenClaw runs to answer a background
+# exec completion ("Exec completed ..." wake) are not written to transcript_events,
+# so the reply JD actually saw (a message-tool send) existed only here. Found
+# 2026-12-13: 6 of 7 exec-wake replies since 12/6 were missing from the index.
+# Only message-tool `send` text is indexed from this source, deduped against rows
+# already present, so normal turns (already in the agent DB) are not doubled.
+CLAUDE_CLI_DIR = os.environ.get(
+    "MEMENTO_CLAUDE_CLI_DIR",
+    os.path.expanduser("~/.claude/projects/-Users-jd--openclaw-workspace"),
+)
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY,
@@ -61,6 +72,12 @@ CREATE TABLE IF NOT EXISTS indexed_files (
 CREATE TABLE IF NOT EXISTS indexed_sqlite_sessions (
     session_id TEXT PRIMARY KEY,
     max_seq INTEGER,
+    indexed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS indexed_cli_files (
+    filename TEXT PRIMARY KEY,
+    file_size INTEGER,
     indexed_at TEXT
 );
 
@@ -274,6 +291,90 @@ def cmd_index(conn, verbose=True):
             print(f"Indexed {new_count} file(s), {msg_count} message(s) added.")
 
     cmd_index_sqlite(conn, verbose=verbose)
+    cmd_index_claude_cli(conn, verbose=verbose)
+
+
+def parse_claude_cli_sends(filepath):
+    """Yield message-tool `send` texts from one Claude CLI session .jsonl file."""
+    stem = os.path.basename(filepath).replace(".jsonl", "")
+    with open(filepath, "r", errors="replace") as f:
+        for line in f:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if entry.get("type") != "assistant":
+                continue
+            msg = entry.get("message") or {}
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            timestamp = entry.get("timestamp", "")
+            for item in content:
+                if not isinstance(item, dict) or item.get("type") != "tool_use":
+                    continue
+                name = item.get("name", "")
+                if not (name == "message" or name.endswith("__message")):
+                    continue
+                args = item.get("input") or {}
+                if args.get("action") != "send":
+                    continue
+                text = args.get("message")
+                if not isinstance(text, str) or len(text.strip()) < 2:
+                    continue
+                yield {
+                    "session_id": f"cli:{stem}",
+                    "session_date": timestamp[:10],
+                    "message_id": item.get("id") or f"{stem}-{timestamp}",
+                    "timestamp": timestamp,
+                    "role": "assistant",
+                    "content": text,
+                    "tool_name": "message-send",
+                }
+
+
+def cmd_index_claude_cli(conn, verbose=True):
+    """Index message-tool sends from Claude CLI logs that the agent DB never received."""
+    if not os.path.isdir(CLAUDE_CLI_DIR):
+        return 0
+    cur = conn.cursor()
+    cur.execute("SELECT filename, file_size FROM indexed_cli_files")
+    indexed = {row[0]: row[1] for row in cur.fetchall()}
+    added = 0
+    for fname in sorted(os.listdir(CLAUDE_CLI_DIR)):
+        if not fname.endswith(".jsonl"):
+            continue
+        fpath = os.path.join(CLAUDE_CLI_DIR, fname)
+        try:
+            fsize = os.path.getsize(fpath)
+        except OSError:
+            continue
+        if indexed.get(fname) == fsize:
+            continue
+        for rec in parse_claude_cli_sends(fpath):
+            # Skip text already indexed from the agent DB (same reply, other source).
+            if cur.execute(
+                "SELECT 1 FROM messages WHERE role = 'assistant' AND content = ? LIMIT 1",
+                (rec["content"],),
+            ).fetchone():
+                continue
+            ch = content_hash(rec["role"], rec["content"], rec["timestamp"])
+            cur.execute(
+                """INSERT OR IGNORE INTO messages
+                   (session_id, session_date, message_id, timestamp, role, content, tool_name, content_hash)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (rec["session_id"], rec["session_date"], rec["message_id"],
+                 rec["timestamp"], rec["role"], rec["content"], rec["tool_name"], ch),
+            )
+            added += cur.rowcount
+        cur.execute(
+            "INSERT OR REPLACE INTO indexed_cli_files (filename, file_size, indexed_at) VALUES (?, ?, ?)",
+            (fname, fsize, datetime.now(timezone.utc).isoformat()),
+        )
+    conn.commit()
+    if verbose:
+        print(f"Claude CLI sends: {added} message(s) added.")
+    return added
 
 
 def _decompress_zstd_event(blob, max_output_bytes):
@@ -451,6 +552,7 @@ def cmd_reindex(conn):
     cur.execute("DROP TABLE IF EXISTS messages")
     cur.execute("DROP TABLE IF EXISTS indexed_files")
     cur.execute("DROP TABLE IF EXISTS indexed_sqlite_sessions")
+    cur.execute("DROP TABLE IF EXISTS indexed_cli_files")
     conn.commit()
     conn.executescript(SCHEMA_SQL)
     print("Tables dropped and recreated. Re-indexing all files...")
@@ -560,7 +662,9 @@ def cmd_search(conn, query, role=None, after=None, before=None, limit=10, full=F
     for ts, role_val, session_id, content, tool_name, rank in results:
         ts_fmt = format_timestamp(ts)
         role_label = role_val
-        if tool_name:
+        if tool_name == "message-send":
+            role_label = "assistant (sent)"
+        elif tool_name:
             role_label = f"toolResult:{tool_name}"
 
         display = content if full else (content[:500] + "..." if len(content) > 500 else content)
