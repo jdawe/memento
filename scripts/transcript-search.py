@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -297,12 +298,30 @@ def cmd_index(conn, verbose=True):
 def parse_claude_cli_sends(filepath):
     """Yield message-tool `send` texts from one Claude CLI session .jsonl file."""
     stem = os.path.basename(filepath).replace(".jsonl", "")
+    entries = []
     with open(filepath, "r", errors="replace") as f:
         for line in f:
             try:
-                entry = json.loads(line)
+                entries.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
+    # A send that never reached JD must not be indexed as a reply he saw.
+    # Skip sends whose tool_result is an error or a dry run (12/17: a send with
+    # an unexpanded "$(cat)" placeholder came back dryRun:true, then got indexed).
+    undelivered = set()
+    for entry in entries:
+        msg = entry.get("message") or {}
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "tool_result":
+                continue
+            body = item.get("content")
+            text = json.dumps(body) if not isinstance(body, str) else body
+            if item.get("is_error") or re.search(r'\\?"dryRun\\?"\s*:\s*true', text):
+                undelivered.add(item.get("tool_use_id"))
+    for entry in entries:
             if entry.get("type") != "assistant":
                 continue
             msg = entry.get("message") or {}
@@ -318,6 +337,8 @@ def parse_claude_cli_sends(filepath):
                     continue
                 args = item.get("input") or {}
                 if args.get("action") != "send":
+                    continue
+                if item.get("id") in undelivered:
                     continue
                 text = args.get("message")
                 if not isinstance(text, str) or len(text.strip()) < 2:
